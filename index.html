@@ -1,0 +1,229 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>AimCam</title>
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#0e0e0f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<link rel="apple-touch-icon" href="icon-192.png">
+<link rel="icon" href="icon-192.png">
+
+<style>
+:root{--bg:#f4f4f2;--fg:#111;--mut:#666;--card:#fff;--acc:#e8473b;--ok:#1fa35c;box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+@media (prefers-color-scheme:dark){:root:not([data-theme="light"]){--bg:#0e0e0f;--fg:#f2f2f0;--mut:#9a9a9a;--card:#1b1b1d}}
+:root[data-theme="dark"]{--bg:#0e0e0f;--fg:#f2f2f0;--mut:#9a9a9a;--card:#1b1b1d}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0}
+body{background:var(--bg);color:var(--fg);font-family:system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column;align-items:center}
+#app{width:100%;max-width:520px;height:100%;display:flex;flex-direction:column;gap:10px;padding:10px}
+#stage{position:relative;flex:1;min-height:0;background:#000;border-radius:18px;overflow:hidden}
+video{width:100%;height:100%;object-fit:cover;display:block}
+video.mirror{transform:scaleX(-1)}
+canvas#ov{position:absolute;inset:0;width:100%;height:100%;pointer-events:none}
+#hint{position:absolute;left:0;right:0;top:12px;text-align:center;font-weight:600;font-size:15px;color:#fff;text-shadow:0 1px 4px #000}
+#hint span{background:rgba(0,0,0,.55);padding:6px 12px;border-radius:99px}
+#hint.ok span{background:var(--ok)}
+#msg{position:absolute;inset:0;display:none;align-items:center;justify-content:center;text-align:center;padding:28px;color:#fff;background:rgba(0,0,0,.8);font-size:15px;line-height:1.5}
+#msg button{margin-top:14px}
+#flash{position:absolute;inset:0;background:#fff;opacity:0;pointer-events:none;transition:opacity .25s}
+.row{display:flex;align-items:center;justify-content:space-between;gap:8px}
+.chips{display:flex;gap:6px;flex-wrap:wrap}
+.chip,button.s{background:var(--card);color:var(--fg);border:1px solid rgba(128,128,128,.3);border-radius:99px;padding:8px 12px;font-size:13px;cursor:pointer}
+.chip.on{background:var(--acc);color:#fff;border-color:var(--acc)}
+#shutter{width:72px;height:72px;border-radius:50%;border:4px solid var(--fg);background:var(--card);cursor:pointer;position:relative}
+#shutter::after{content:"";position:absolute;inset:6px;border-radius:50%;background:var(--acc)}
+#shutter:active::after{inset:10px}
+#strip{display:flex;gap:6px;overflow-x:auto;min-height:52px;flex:1}
+#strip img{height:52px;width:52px;object-fit:cover;border-radius:10px;cursor:pointer;flex:none}
+#viewer{position:fixed;inset:0;background:rgba(0,0,0,.92);display:none;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:16px;z-index:5;color:#fff;font-size:13px;text-align:center}
+#viewer img{max-width:100%;max-height:75%;border-radius:12px}
+</style>
+</head>
+<body>
+<div id="app">
+  <div id="stage">
+    <video id="v" autoplay playsinline muted></video>
+    <canvas id="ov"></canvas>
+    <div id="hint"><span>Starting camera…</span></div>
+    <div id="flash"></div>
+    <div id="msg"><div><div id="msgt"></div><button class="chip on" id="retry">Try again</button></div></div>
+  </div>
+  <div class="chips">
+    <button class="chip on" id="tAssist">Aim assist</button>
+    <button class="chip" id="tAuto">Auto-shoot</button>
+    <button class="chip on" id="tCrop">Snap-crop</button>
+    <button class="chip" id="tMode">Target: thirds</button>
+  </div>
+  <div class="row">
+    <div id="strip"></div>
+    <button id="shutter" aria-label="Take photo"></button>
+    <button class="s" id="flip">Flip</button>
+  </div>
+</div>
+<div id="viewer"><img id="vimg" alt="Photo"><div>Press and hold the photo to save it.</div><button class="chip on" id="vclose">Close</button></div>
+
+<script>
+const $=id=>document.getElementById(id);
+const v=$('v'),ov=$('ov'),ctx=ov.getContext('2d');
+const S={assist:true,auto:false,crop:true,center:false,facing:'environment',stream:null,
+  t:null,raw:null,aligned:0,cool:0,shots:[]};
+const work=document.createElement('canvas');work.width=64;work.height=48;
+const wctx=work.getContext('2d',{willReadFrequently:true});
+let prev=null,fd=null;
+try{if('FaceDetector' in window)fd=new FaceDetector({fastMode:true,maxDetectedFaces:3});}catch(e){fd=null}
+
+function toggle(id,key,label){
+  const b=$(id);
+  b.onclick=()=>{S[key]=!S[key];b.classList.toggle('on',S[key]);if(label)b.textContent=label(S[key])};
+}
+toggle('tAssist','assist');toggle('tAuto','auto');toggle('tCrop','crop');
+$('tMode').onclick=()=>{S.center=!S.center;$('tMode').textContent='Target: '+(S.center?'center':'thirds');$('tMode').classList.toggle('on',S.center)};
+
+async function start(){
+  $('msg').style.display='none';
+  if(S.stream)S.stream.getTracks().forEach(t=>t.stop());
+  try{
+    S.stream=await navigator.mediaDevices.getUserMedia({video:{facingMode:S.facing,width:{ideal:1920},height:{ideal:1080}},audio:false});
+    v.srcObject=S.stream;v.classList.toggle('mirror',S.facing==='user');
+    await v.play();prev=null;S.t=null;
+  }catch(e){
+    $('msgt').textContent='Camera access was blocked or isn’t available. Allow camera permission for this page and try again. If it still fails, open the artifact link directly in your browser rather than inside a preview.';
+    $('msg').style.display='flex';
+  }
+}
+$('retry').onclick=start;
+$('flip').onclick=()=>{S.facing=S.facing==='user'?'environment':'user';start()};
+
+// ---- subject detection ----
+async function detect(){
+  if(v.readyState<2)return null;
+  if(fd){
+    try{
+      const f=await fd.detect(v);
+      if(f.length){
+        const b=f.map(x=>x.boundingBox);
+        const x0=Math.min(...b.map(q=>q.x)),y0=Math.min(...b.map(q=>q.y));
+        const x1=Math.max(...b.map(q=>q.x+q.width)),y1=Math.max(...b.map(q=>q.y+q.height));
+        return {x:(x0+x1)/2/v.videoWidth,y:(y0+y1)/2/v.videoHeight,w:(x1-x0)/v.videoWidth,h:(y1-y0)/v.videoHeight,kind:'face'};
+      }
+    }catch(e){fd=null}
+  }
+  // fallback: weight = edge contrast + motion, find weighted centroid
+  wctx.drawImage(v,0,0,64,48);
+  const d=wctx.getImageData(0,0,64,48).data,g=new Float32Array(64*48);
+  for(let i=0;i<g.length;i++)g[i]=d[i*4]*.3+d[i*4+1]*.59+d[i*4+2]*.11;
+  let sw=0,sx=0,sy=0,pts=[];
+  for(let y=1;y<47;y++)for(let x=1;x<63;x++){
+    const i=y*64+x;
+    let w=Math.abs(g[i+1]-g[i-1])+Math.abs(g[i+64]-g[i-64]);
+    if(prev)w+=Math.abs(g[i]-prev[i])*1.5;
+    const cx=(x-32)/32,cy=(y-24)/24;w*=1-.35*(cx*cx+cy*cy); // favor middle
+    pts.push([x,y,w]);sw+=w;sx+=x*w;sy+=y*w;
+  }
+  prev=g;
+  if(sw<400)return null;
+  const mx=sx/sw,my=sy/sw;let vx=0,vy=0;
+  for(const [x,y,w] of pts){vx+=w*(x-mx)**2;vy+=w*(y-my)**2}
+  return {x:mx/64,y:my/48,w:Math.min(.6,Math.sqrt(vx/sw)*2.4/64),h:Math.min(.6,Math.sqrt(vy/sw)*2.4/48),kind:'subject'};
+}
+let busy=false;
+setInterval(async()=>{
+  if(busy||!S.assist)return;busy=true;
+  const r=await detect();busy=false;
+  if(r){
+    if(S.facing==='user')r.x=1-r.x; // match the mirrored preview
+    S.raw=r;
+  }else S.raw=null;
+},110);
+
+// ---- ideal point ----
+function ideal(t){
+  if(S.center)return {x:.5,y:.5};
+  const xs=[1/3,2/3],ys=[.4,.4]; // eye-level-ish upper third line
+  const x=Math.abs(t.x-xs[0])<Math.abs(t.x-xs[1])?xs[0]:xs[1];
+  return {x,y:1/3};
+}
+
+// ---- render loop ----
+function frame(ts){
+  const W=ov.clientWidth,H=ov.clientHeight;
+  if(ov.width!==W*devicePixelRatio){ov.width=W*devicePixelRatio;ov.height=H*devicePixelRatio}
+  ctx.setTransform(devicePixelRatio,0,0,devicePixelRatio,0,0);ctx.clearRect(0,0,W,H);
+  // thirds grid
+  ctx.strokeStyle='rgba(255,255,255,.35)';ctx.lineWidth=1;ctx.beginPath();
+  for(const f of [1/3,2/3]){ctx.moveTo(W*f,0);ctx.lineTo(W*f,H);ctx.moveTo(0,H*f);ctx.lineTo(W,H*f)}
+  ctx.stroke();
+  const hint=$('hint'),hs=hint.firstElementChild;
+  if(!S.assist){hs.textContent='Aim assist off';hint.className='';S.aligned=0}
+  else if(!S.raw){
+    S.t=null;S.aligned=0;hint.className='';hs.textContent='Searching for a subject…';
+  }else{
+    S.t=S.t?{...S.raw,x:S.t.x+(S.raw.x-S.t.x)*.25,y:S.t.y+(S.raw.y-S.t.y)*.25,w:S.t.w+(S.raw.w-S.t.w)*.2,h:S.t.h+(S.raw.h-S.t.h)*.2}:S.raw;
+    const t=S.t,id=ideal(t),dx=t.x-id.x,dy=t.y-id.y,thr=.06;
+    const ok=Math.abs(dx)<thr&&Math.abs(dy)<thr;
+    const col=ok?'#1fa35c':'#e8473b';
+    // ideal point
+    ctx.strokeStyle='#fff';ctx.lineWidth=2;ctx.beginPath();ctx.arc(id.x*W,id.y*H,14,0,7);ctx.stroke();
+    ctx.beginPath();ctx.moveTo(id.x*W-22,id.y*H);ctx.lineTo(id.x*W+22,id.y*H);ctx.moveTo(id.x*W,id.y*H-22);ctx.lineTo(id.x*W,id.y*H+22);ctx.stroke();
+    // lock-on reticle
+    const bw=Math.max(.14,t.w)*W,bh=Math.max(.14,t.h)*H,bx=t.x*W-bw/2,by=t.y*H-bh/2,c=Math.min(bw,bh)*.28;
+    ctx.strokeStyle=col;ctx.lineWidth=3;ctx.beginPath();
+    [[bx,by,1,1],[bx+bw,by,-1,1],[bx,by+bh,1,-1],[bx+bw,by+bh,-1,-1]].forEach(([x,y,a,b])=>{ctx.moveTo(x+a*c,y);ctx.lineTo(x,y);ctx.lineTo(x,y+b*c)});
+    ctx.stroke();
+    ctx.fillStyle=col;ctx.beginPath();ctx.arc(t.x*W,t.y*H,4,0,7);ctx.fill();
+    ctx.setLineDash([5,5]);ctx.lineWidth=1.5;ctx.beginPath();ctx.moveTo(t.x*W,t.y*H);ctx.lineTo(id.x*W,id.y*H);ctx.stroke();ctx.setLineDash([]);
+    if(ok){hs.textContent=S.auto?'Locked – hold steady…':'Locked ✓ tap shutter';hint.className='ok';
+      S.aligned+=1;
+      if(S.auto&&S.aligned>55&&ts>S.cool){shoot();S.cool=ts+3000;S.aligned=0}
+    }else{
+      S.aligned=0;hint.className='';
+      const m=[];
+      if(Math.abs(dx)>=thr)m.push(dx>0?'pan right':'pan left'); // subject is right of target → turn the camera right
+      if(Math.abs(dy)>=thr)m.push(dy>0?'tilt down':'tilt up');
+      hs.textContent='Aim: '+m.join(' & ');
+    }
+  }
+  requestAnimationFrame(frame);
+}
+requestAnimationFrame(frame);
+
+// ---- capture ----
+function shoot(){
+  if(v.readyState<2)return;
+  const vw=v.videoWidth,vh=v.videoHeight;
+  let sx=0,sy=0,sw=vw,sh=vh;
+  if(S.crop&&S.assist&&S.t){
+    // visible area of the <video> (object-fit:cover) is the full frame region shown on screen
+    const sr=v.clientWidth/v.clientHeight,vr=vw/vh;
+    let vx=0,vy=0,vW=vw,vH=vh;
+    if(vr>sr){vW=vh*sr;vx=(vw-vW)/2}else{vH=vw/sr;vy=(vh-vH)/2}
+    const tx=S.facing==='user'?1-S.t.x:S.t.x; // back to un-mirrored source space
+    const px=vx+tx*vW,py=vy+S.t.y*vH;
+    const id=ideal(S.t),ix=S.facing==='user'?1-id.x:id.x,k=.8;
+    sw=vW*k;sh=vH*k;
+    sx=Math.min(Math.max(px-ix*sw,0),vw-sw);
+    sy=Math.min(Math.max(py-id.y*sh,0),vh-sh);
+  }else{
+    const sr=v.clientWidth/v.clientHeight,vr=vw/vh;
+    if(vr>sr){sw=vh*sr;sx=(vw-sw)/2}else{sh=vw/sr;sy=(vh-sh)/2}
+  }
+  const c=document.createElement('canvas');c.width=Math.round(sw);c.height=Math.round(sh);
+  const x=c.getContext('2d');
+  if(S.facing==='user'){x.translate(c.width,0);x.scale(-1,1)}
+  x.drawImage(v,sx,sy,sw,sh,0,0,c.width,c.height);
+  const url=c.toDataURL('image/jpeg',.92);
+  S.shots.unshift(url);
+  const im=new Image();im.src=url;im.alt='Photo '+S.shots.length;im.onclick=()=>{$('vimg').src=url;$('viewer').style.display='flex'};
+  $('strip').prepend(im);
+  const f=$('flash');f.style.opacity=.9;setTimeout(()=>f.style.opacity=0,80);
+}
+$('shutter').onclick=shoot;
+$('vclose').onclick=()=>$('viewer').style.display='none';
+if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('sw.js').catch(()=>{}))}
+start();
+</script>
+</body>
+</html>
